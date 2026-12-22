@@ -1,0 +1,15 @@
+# Build outputs
+build/
+dist/
+*.dylib
+*.o
+*.dSYM/
+
+# Runtime & local logs
+*.log
+*.pid
+*.tar.gz
+*.zip
+
+# macOS
+.DS_Store
