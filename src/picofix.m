@@ -1,34 +1,42 @@
-// PICO Connect Mac Fix (v5.4) — Zero-disk-patch VideoToolbox & ScreenCaptureKit optimizer
+// PICO Connect Mac Fix (v5.6) — Zero-disk-patch VideoToolbox & ScreenCaptureKit optimizer
 //
 // License: MIT
 //
 // What this dylib does (loaded into an isolated copy of ps_server via DYLD_INSERT_LIBRARIES):
-//   1. VideoToolbox speed tuning (6/6 properties): RealTime=true,
+//   1. Disables VideoToolbox RealTime mode (RealTime=false, clamped even when ps_server
+//      tries to set true): fixes Apple AVE / VTEncoderXPCService's deterministic t=3.0s
+//      down-clocking / slow-gear lock (4096x2304: 15.8 -> 12.16 ms; 3840x2176: 21.0 -> 8.8 ms).
+//   2. Hidden AVE motion search tuning (MotionEstimationSearchMode=0: 192x96, CacheMode=0):
+//      overrides Apple's slow default mode=4 (320x192, CacheMode=1), saving another
+//      ~2.55 ms/frame on 4096x2304 (12.16 -> 9.61 ms, min 8.41 ms) and ~3.6 ms on 3840x2176
+//      with 4x larger search range than mode=6 (96x64).
+//   3. VideoToolbox speed tuning (6/6 properties): RealTime=false,
 //      PrioritizeEncodingSpeedOverQuality=true, AllowFrameReordering=false,
-//      MaximizePowerEfficiency=false, MaximumRealTimeFrameRate=90,
-//      SpatialAdaptiveQPLevel=Disable. NEVER enables EnableLowLatencyRateControl
+//      MaximizePowerEfficiency=false, SpatialAdaptiveQPLevel=Disable,
+//      MotionEstimationSearchMode=0. NEVER enables EnableLowLatencyRateControl
 //      (halves 4K HEVC throughput on Apple Silicon).
-//   2. Bitrate & color normalization: clamps 4K to 60/90 Mbps, <4K to 30/45 Mbps,
+//   4. Bitrate & color normalization: clamps 4K to 60/90 Mbps, <4K to 30/45 Mbps,
 //      raises non-zero MaxKeyFrameInterval to 450, and normalizes tags to BT.709.
-//   3. Native zero-copy ScreenCaptureKit 420v (PICOFIX_SCK=1, requires Screen Recording
+//   5. Native zero-copy ScreenCaptureKit 420v (PICOFIX_SCK=1, requires Screen Recording
 //      permission; checks CGPreflightScreenCaptureAccess() without prompting):
 //      replaces BGRA input with native 420v IOSurface (0.00 ms conversion),
 //      showsCursor=0 (avoids double cursor since VR renders cursor separately),
 //      queueDepth=3, explicit BT.709 colorMatrix/colorSpaceName.
 //      Falls back automatically to Metal BGRA->420v compute pass (~0.5-1.5 ms) if denied.
-//   4. Single active HW VTCompressionSession (PICOFIX_SINGLE_VT=1): returns an
+//   6. Single active HW VTCompressionSession (PICOFIX_SINGLE_VT=1): returns an
 //      un-prepared 64x64 dummy handle to ps_server and manages strictly ONE live
-//      real-time HW encoder across dual displays (debounced 80 ms on cursor focus
-//      switch, ~10-30 ms recreate). Prevents Apple VTEncoderXPCService's dual-session
-//      throttle (cuts 3072x1984 from 27.5 ms -> 8.39 ms!).
-//   5. Optional queue-latch drain (PICOFIX_DRAIN=0 by default — ps_server requests an
+//      HW encoder across dual displays (debounced 80 ms on cursor focus switch,
+//      ~10-30 ms recreate). Prevents Apple VTEncoderXPCService's dual-session throttle.
+//   7. Optional queue-latch drain (PICOFIX_DRAIN=0 by default — ps_server requests an
 //      IDR keyframe on FrameDropped, so enabling drain can trigger IDR storms).
-//   6. Log spam suppression: invokes ps_base::LogWriter::SetOuputLogLevel(1) if present.
+//   8. Log spam suppression: invokes ps_base::LogWriter::SetOuputLogLevel(1) if present.
 //
 // Env knobs:
 //   PICOFIX_DISABLE=1             Disable all overrides (telemetry still runs)
 //   PICOFIX_VERBOSE=1             Log VT SetProperty keys + values
 //   PICOFIX_LOG=<path>            Log file path (default /tmp/picofix_hook.log)
+//   PICOFIX_REALTIME=0|1          Allow ps_server RealTime=true (default 0 -> force false)
+//   PICOFIX_ME_MODE=<int>         MotionEstimationSearchMode (default 0=192x96 c0, -1=off)
 //   PICOFIX_SINGLE_VT=0|1         Single active HW VTCompressionSession (default 1)
 //   PICOFIX_SINGLE_DEBOUNCE_MS=N  Focus-switch debounce before recreate (default 80)
 //   PICOFIX_SCK=0|1               Native ScreenCaptureKit 420v swap (default 0; wrapper sets 1)
@@ -174,6 +182,8 @@ static int g_single_vt          = 1;
 static int g_single_debounce_ms = 80;
 static int g_drain_enabled      = 0;
 static int g_drain_cooldown_ms  = 500;
+static int g_force_rt_off       = 1; // Force RealTime=false to eliminate Apple AVE 3s throttle
+static int g_me_mode            = 0; // MotionEstimationSearchMode=0 (192x96, CacheMode=0)
 static int g_active_slot        = -1;
 static double g_last_switch_ms  = 0;
 
@@ -671,18 +681,23 @@ static void recompute_roles_locked(void) {
 static void apply_fix(VTCompressionSessionRef s, int w, int h, int is_primary) {
     if (!s || !g_enabled) return;
     int ok = 0, total = 0;
-    total++; ok += setprop_raw(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue, "RealTime=true");
+    total++; ok += setprop_raw(s, kVTCompressionPropertyKey_RealTime,
+                               g_force_rt_off ? kCFBooleanFalse : kCFBooleanTrue,
+                               g_force_rt_off ? "RealTime=false" : "RealTime=true");
     total++; ok += setprop_raw(s, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue, "PrioritizeEncodingSpeedOverQuality=true");
     total++; ok += setprop_raw(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "AllowFrameReordering=false");
     total++; ok += setprop_raw(s, kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse, "MaximizePowerEfficiency=false");
-    if (g_max_rt_fps > 0) {
+    if (!g_force_rt_off && g_max_rt_fps > 0) {
         total++; ok += setprop_double(s, kVTCompressionPropertyKey_MaximumRealTimeFrameRate, (double)g_max_rt_fps, "MaximumRealTimeFrameRate");
     }
     if (g_disable_saqp) {
         total++; ok += setprop_int(s, kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, kVTQPModulationLevel_Disable, "SpatialAdaptiveQPLevel=Disable");
     }
-    logmsg("applied speed hints to session %p (%dx%d role=%s rt_fps=%d, %d/%d ok)",
-           (void*)s, w, h, is_primary ? "PRIMARY" : "SECONDARY", g_max_rt_fps, ok, total);
+    if (g_me_mode >= 0) {
+        total++; ok += setprop_int(s, CFSTR("MotionEstimationSearchMode"), g_me_mode, "MotionEstimationSearchMode");
+    }
+    logmsg("applied speed hints to session %p (%dx%d role=%s rt_off=%d rt_fps=%d me=%d, %d/%d ok)",
+           (void*)s, w, h, is_primary ? "PRIMARY" : "SECONDARY", g_force_rt_off, g_max_rt_fps, g_me_mode, ok, total);
 }
 
 // --- Metal BGRA -> 420v (NV12) compute shader -------------------------------
@@ -1728,6 +1743,10 @@ static OSStatus my_SetProperty(CFTypeRef s, CFStringRef key, CFTypeRef val) {
                 owned = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &g_min_gop);
                 use_val = owned; clamped = 1;
             }
+        } else if (g_force_rt_off && CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
+            if (val != kCFBooleanFalse) {
+                use_val = kCFBooleanFalse; clamped = 1;
+            }
         } else if (g_nv12 && CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries)) {
             use_val = kCVImageBufferColorPrimaries_ITU_R_709_2; clamped = 1;
         } else if (g_nv12 && CFEqual(key, kVTCompressionPropertyKey_TransferFunction)) {
@@ -1829,6 +1848,8 @@ __attribute__((constructor)) static void init_hook(void) {
     g_single_debounce_ms = env_int("PICOFIX_SINGLE_DEBOUNCE_MS", 80);
     g_drain_enabled = env_int("PICOFIX_DRAIN", 0);
     g_drain_cooldown_ms = env_int("PICOFIX_DRAIN_COOLDOWN_MS", 500);
+    g_force_rt_off  = env_int("PICOFIX_REALTIME", 0) ? 0 : 1;
+    g_me_mode       = env_int("PICOFIX_ME_MODE", 0);
     g_sck_enabled   = env_int("PICOFIX_SCK", 0);
     g_sck_fps       = env_int("PICOFIX_SCK_FPS", 90);
     g_sck_cursor    = env_int("PICOFIX_SCK_CURSOR", 0);
@@ -1857,8 +1878,8 @@ __attribute__((constructor)) static void init_hook(void) {
     real_CopySupportedProps = (typeof(real_CopySupportedProps))_interpose_VTSessionCopySupportedPropertyDictionary.replacee;
     real_CreateTexFromImage = (typeof(real_CreateTexFromImage))_interpose_CVMetalTextureCacheCreateTextureFromImage.replacee;
 
-    logmsg("picofix v5.4 loaded (single-vt+sck+drain): en=%d single_vt=%d(deb=%dms) drain=%d(cd=%dms) nv12=%d skip_ps_metal=%d sck=%d(preflight=%d,fps=%d,cur=%d,qd=%d) 4K(%dk/%dk) <4K(%dk/%dk) rt=%d saqp_off=%d loglvl=%d",
-           g_enabled, g_single_vt, g_single_debounce_ms, g_drain_enabled, g_drain_cooldown_ms, g_nv12, g_skip_ps_metal, g_sck_enabled, g_sck_preflight, g_sck_fps, g_sck_cursor, g_sck_depth,
+    logmsg("picofix v5.6 loaded (rt-off+me0+single-vt+sck): en=%d rt_off=%d me=%d single_vt=%d(deb=%dms) drain=%d(cd=%dms) nv12=%d skip_ps_metal=%d sck=%d(preflight=%d,fps=%d,cur=%d,qd=%d) 4K(%dk/%dk) <4K(%dk/%dk) rt=%d saqp_off=%d loglvl=%d",
+           g_enabled, g_force_rt_off, g_me_mode, g_single_vt, g_single_debounce_ms, g_drain_enabled, g_drain_cooldown_ms, g_nv12, g_skip_ps_metal, g_sck_enabled, g_sck_preflight, g_sck_fps, g_sck_cursor, g_sck_depth,
            g_max_avg_kbps, g_max_peak_kbps, g_sec_avg_kbps, g_sec_peak_kbps,
            g_max_rt_fps, g_disable_saqp, g_log_level);
 }

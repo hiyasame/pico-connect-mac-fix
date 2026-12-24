@@ -19,13 +19,15 @@
 
 在 **M2 Max（30 核 GPU / 32 GB）+ 千兆局域网（Wi-Fi 5GHz 80MHz，RTT ~4.9 ms / 0 丢包）** 实测原版桌面串流（主屏 `4096×2304 @ 90fps` + 内置屏 `3072×1984 @ 90fps`，HEVC 8-bit）时，丢帧率高达 **33% ~ 64.5%**，单帧耗时 `32 ~ 65 ms`（90fps 预算仅 `11.11 ms`）。
 
-排查定位出 5 个叠加根因：
+排查定位出 7 个叠加根因：
 
-1. **VideoToolbox 缺少关键低延迟/速度开关**：原版未设置 `PrioritizeEncodingSpeedOverQuality=true`、`MaximizePowerEfficiency=false`、`MaximumRealTimeFrameRate=90` 和 `SpatialAdaptiveQPLevel=Disable`，且允许高达 `140~168 Mbps` 的平均码率与 `440~670 Mbps` 瞬时突发尖峰。
-2. **输入格式为 `BGRA`（37.7 MB/帧）**：原版 `ScreenCaptureKit` 抓取 `BGRA` 后送入 `VideoToolbox`，实测 `4K@90fps` 下仅输入格式差异就比原生 `420v (NV12)` 慢约 **4.0 ms/帧**（`15.89 ms` vs `11.91 ms`）。
-3. **Apple `VTEncoderXPCService` 双会话降档锁死（极隐蔽的硬件/系统坑）**：同进程内只要先后有两个实时 HEVC `VTCompressionSession` 都开始编码，后编码的会话（甚至两块屏一起）会被系统持久打进慢档——实测 **`3072×1984` 单独跑仅 `7.43 ms`，与 `4K` 双会话共存时暴跌到 `25.9 ~ 27.5 ms`（慢 3.3 倍）**！单纯把旧会话设为 `RealTime=false` 或仅跳过帧也无法解除。
-4. **误开的 `EnableLowLatencyRateControl` 会腰斩吞吐**：本地基准验证过，在 Apple Silicon 4K HEVC 上开启该选项（对应 FFmpeg `AV_CODEC_FLAG_LOW_DELAY`）会让吞吐暴跌至 `41.5 fps (24.09 ms)`。本项目**严禁**开启它。
-5. **高频 `debug` 日志持续刷盘**：原版 `ps_server` 默认输出全量 debug 日志，每 5 分钟写入 20 MB。
+1. **Apple `AVE` 在 `RealTime=true` 下固定 3 秒降档（最隐蔽的元凶！）**：无干扰纯 `VideoToolbox` 逐秒基准证实，只要开启 `kVTCompressionPropertyKey_RealTime=true`，几乎所有参数组合都会在 **`t = 3.0s` 准时掉进慢档**（`4096×2304`: `12.3 → 15.8 ms`；标准 4K `3840×2176`: `11.7 → 21.0 ms`；`3840×2160` 甚至飙升至 `56.1 ms`）。**将其设为 `false` 后，掉档彻底消失，18 秒稳如直线。**
+2. **隐藏属性 `MotionEstimationSearchMode` 默认选了最慢档位**：M2 Max `ave.hevc` 默认使用 `mode=4`（搜索范围 `320×192`，`CacheMode=1`）。改为 **`mode=0`（`192×96`，`CacheMode=0`）** 后，`4096×2304` 白捡 **`-2.55 ms/帧`**（`12.16 → 9.61 ms`），`3840×2176` 白捡 **`-3.6 ms/帧`**，且搜索面积仍是 `mode=6`（`96×64`）的 **4 倍**。
+3. **VideoToolbox 缺少关键低延迟/速度开关**：原版未设置 `PrioritizeEncodingSpeedOverQuality=true`、`MaximizePowerEfficiency=false` 和 `SpatialAdaptiveQPLevel=Disable`，且允许高达 `140~168 Mbps` 的平均码率与 `440~670 Mbps` 瞬时突发尖峰。
+4. **输入格式为 `BGRA`（37.7 MB/帧）**：原版 `ScreenCaptureKit` 抓取 `BGRA` 后送入 `VideoToolbox`，实测 `4K@90fps` 下仅输入格式差异就比原生 `420v (NV12)` 慢约 **4.0 ms/帧**（`15.89 ms` vs `11.91 ms`）。
+5. **Apple `VTEncoderXPCService` 双会话降档锁死**：同进程内只要先后有两个实时 HEVC `VTCompressionSession` 都开始编码，后编码的会话（甚至两块屏一起）会被系统持久打进慢档——实测 **`3072×1984` 单独跑仅 `7.43 ms`，与 `4K` 双会话共存时暴跌到 `25.9 ~ 27.5 ms`（慢 3.3 倍）**！
+6. **误开的 `EnableLowLatencyRateControl` 会腰斩吞吐**：本地基准验证过，在 Apple Silicon 4K HEVC 上开启该选项（对应 FFmpeg `AV_CODEC_FLAG_LOW_DELAY`）会让吞吐暴跌至 `41.5 fps (24.09 ms)`。本项目**严禁**开启它。
+7. **高频 `debug` 日志持续刷盘**：原版 `ps_server` 默认输出全量 debug 日志，每 5 分钟写入 20 MB。
 
 ---
 
@@ -35,7 +37,7 @@
 
 | # | 改动项 | 具体实现 |
 | :-: | :--- | :--- |
-| 1 | **VideoToolbox 6 项速度调优** | 显式设置 `RealTime=true`、`PrioritizeEncodingSpeedOverQuality=true`、`AllowFrameReordering=false`、`MaximizePowerEfficiency=false`、`MaximumRealTimeFrameRate=90`、`SpatialAdaptiveQPLevel=Disable`；明确**不启用** `EnableLowLatencyRateControl`。 |
+| 1 | **强制 `RealTime=false` + `MotionEstimationSearchMode=0` + 速度调优（6/6）** | 拦截并强行将 `ps_server` 设置的 `RealTime=true` 钳制为 **`false`**（根除 `t=3.0s` 必然降档），同时设置隐藏属性 **`MotionEstimationSearchMode=0`**（`192×96, CacheMode=0`，替代默认 `mode=4` `320×192, CacheMode=1`）、`PrioritizeEncodingSpeedOverQuality=true`、`AllowFrameReordering=false`、`MaximizePowerEfficiency=false`、`SpatialAdaptiveQPLevel=Disable`；明确**不启用** `EnableLowLatencyRateControl` / `EncoderUsage=1` / `CBR`。 |
 | 2 | **码率钳制与色彩统一** | `4K`（≥7M 像素）钳制 `AverageBitRate` / `DataRateLimits` 为 `60 / 90 Mbps`，`<4K` 为 `30 / 45 Mbps`；非零 `MaxKeyFrameInterval` 拉高至 `450`；色彩标签统一为 `ITU_R_709_2`（BT.709）。 |
 | 3 | **原生零拷贝 `ScreenCaptureKit 420v`（`PICOFIX_SCK=1`）** | 拦截编码帧输入，直接替换为同显示器的原生 `ScreenCaptureKit` `420v (NV12)` `IOSurface`（`queueDepth=3`、`BT.709`、**`showsCursor=0`** 避免与 VR 端自绘光标重影）。通过非弹窗 `CGPreflightScreenCaptureAccess()` 检查权限；未授权时自动无痛回退到 Metal `BGRA → 420v` 计算着色器。 |
 | 4 | **单活跃硬件编码会话（`PICOFIX_SINGLE_VT=1`）** | 返回未 `Prepare` 的 `64×64` 占位 `VTCompressionSessionRef` 给 `ps_server`（确保 `CFRelease` 等调用安全，零硬件资源占用），同时拦截并重放 `VTSessionSetProperty` / `VTSessionCopyProperty`。全进程**永远只保留 1 个真实硬件编码会话**；鼠标切到另一块屏停留 `≥80ms` 后销毁旧会话并重建新会话（实测仅 `10~30 ms`），彻底消除双会话降档锁死。 |
@@ -59,21 +61,26 @@
 | `v3.2` | BGRA + 速度开关 + 焦点仲裁 | `proc 20.50 ms`（min `13 ms`） | `10.13%` |
 | `v4.0` | Metal `BGRA → 420v` | 快档 `11.6 ~ 14.2 ms` / 慢档 `22.5 ms` | 快档 `2.9%` / 慢档 `13.9%` |
 | `v5.1` | Metal `420v` + 严格互斥仲裁 | 快档 `11.4 ~ 12.7 ms` / 慢档 `16.2 ~ 19.6 ms` | 快档 `~0.3%` / 慢档 `~9.5/s` |
-| **`v5.2`** | **零拷贝 `SCK 420v` + 严格互斥** | **快档 `11.37 ~ 13.60 ms`（min `9.36 ms`，`conv=0.00ms`）** | **3 分钟 7,488 帧仅 13 帧报错（`~0.17%`）** |
+| `v5.2` | 零拷贝 `SCK 420v` + 严格互斥 | 快档 `11.37 ~ 13.60 ms`（min `9.36 ms`）/ 慢档 `~20.5 ms` | 快档 `~0.17%` / 慢档 `~10%` |
+| **`v5.6`（当前）** | **`RealTime=false` + `me=0` + `SCK 420v` + `single_vt`** | **全程稳压 `9.74 ~ 10.15 ms`（min `8.60 ms`，`45~56.8 Mbps` 0 掉档）** | **`0% ~ 0.26%`（整段仅 3 次 `encode_failed`）** |
 
-### 内置屏 `3072×1984 @ 90fps` 对比（关键突破）
+### 内置屏 `3072×1984 @ 90fps` 对比
 
 | 版本 | `enc_ms avg` | `enc_ms min` | 说明 |
 | :--- | :---: | :---: | :--- |
 | `v5.2`（双活跃会话） | `25.90 ~ 27.54 ms` | `16.17 ~ 17.43 ms` | 被 `VTEncoderXPCService` 打进慢档 |
-| **`v5.3 / v5.4`（`single_vt=1`）** | **`8.39 ~ 9.52 ms`** | **`7.51 ~ 7.64 ms`** | **提速 > 3 倍（达 ~116 fps 编码能力）** |
+| `v5.3 / v5.4`（`single_vt=1`） | `8.39 ~ 9.52 ms` | `7.51 ~ 7.64 ms` | 提速 > 3 倍（偶发 13.9 ms 慢档） |
+| **`v5.6`（+ `RealTime=false` + `me=0`）** | **`7.22 ~ 7.51 ms`** | **`6.04 ~ 6.51 ms`** | **0 掉档、0 主动丢帧、`pending_gap=0.024`** |
 
-### 独立无干扰 `4K ↔ 3K` 单会话切换基准（`64×64` 占位句柄）
-- `4K`：`avg=10.87 ~ 11.34 ms`（`min=8.24 ms`）
-- `3K`：`avg=7.97 ~ 8.40 ms`（`min=6.69 ms`）
-- 切换重建耗时：`9.5 ~ 27.2 ms`（仅 1~2 帧，防抖 `80ms`）
+### 独立无干扰 18 秒逐秒长稳基准（纯 `VideoToolbox`，`0` 错误、`0` 掉档）
 
-> 诚实说明：偶发情况下（`ps_server` 允许 `encoder_pending_frame_gap_max=2` 排队），单会话 `4K` 长时间满帧运行时仍可能出现短暂 2 帧流水线排队（`in_flight≈1.6`、`enc_avg≈20.6 ms`，但真实吞吐仍在 `77.6 fps` / `12.9 ms/帧`）。这属于上游 `ps_server` 内部调度上限；通过 `single_vt` + `SCK 420v` 已把绝大多数时间压在极致流畅区间。
+| 分辨率 | 默认 (`RealTime=YES, me=4`) | 仅 `RealTime=NO` | **`RealTime=NO + me=0`（`v5.6`）** | 相对 `90fps` 红线 (`11.11ms`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `4096×2304 @ 90fps` | 稳态 `15.8 ms`（3s 掉档） | `12.16 ms` | **`9.61 ms`（`min=8.41`）** | **富裕 `1.50 ms`** |
+| `3840×2176 @ 90fps` | 稳态 `21.0 ms`（3s 掉档） | — | **`8.78 ms`（`min=7.66`）** | **富裕 `2.33 ms`** |
+| `3072×1984 @ 90fps` | 慢档 `13.9 ms` | — | **`9.05 ms`（`min=7.84`）** | **富裕 `2.06 ms`** |
+
+*(双屏切换重建耗时：`9.5 ~ 28.9 ms`，仅 1~2 帧，防抖 `80ms`。)*
 
 ---
 
@@ -155,6 +162,8 @@ export PICOFIX_MAX_PEAK_KBPS=110000
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :---: | :--- |
+| `PICOFIX_REALTIME` | `0` | `0`=强制 `RealTime=false`（根治 3 秒掉档）；`1`=保留官方 `RealTime=true` |
+| `PICOFIX_ME_MODE` | `0` | `MotionEstimationSearchMode`（`0`=`192×96, CacheMode=0` 最快；`-1`=保持默认） |
 | `PICOFIX_SCK` | `1`（wrapper） | 启用零拷贝 `ScreenCaptureKit 420v` |
 | `PICOFIX_SCK_CURSOR` | `0` | 是否在画面中绘制系统光标（VR 端自绘，保持 `0` 防双光标） |
 | `PICOFIX_SCK_DEPTH` | `3` | `SCStream` 队列深度（`2~8`） |
